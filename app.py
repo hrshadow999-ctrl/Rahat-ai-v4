@@ -1,114 +1,77 @@
 import os
-import time
-from flask import Flask, jsonify, request
+from typing import Optional
+from fastapi import FastAPI
+from pydantic import BaseModel
 
-app = Flask(__name__)
-
-_CACHE = {}
-_SESSION_STATE = {}
-
-UP_RULES = [
-    "বুলিশ ফেয়ার ভ্যালু গ্যাপ ও সাপোর্ট জোনের বাউন্স কনফার্ম হয়েছে।",
-    "নিচের উইক রিজেকশন এবং ক্রেতার চাপ আপের পক্ষে শক্ত সংকেত দিচ্ছে।",
-    "রেজিস্ট্যান্স ব্রেকের প্রস্তুতি এবং রিসেন্ট গ্রিন ক্যান্ডেল মোমেন্টাম ইতিবাচক।",
-    "রেঞ্জের নিচের সাপোর্ট ধরে ক্লোজিং প্রেশার আপের দিকে যাচ্ছে।",
-]
-
-DOWN_RULES = [
-    "বেয়ারিশ ফেয়ার ভ্যালু গ্যাপ ও রেজিস্ট্যান্স রিজেকশন কনফার্ম হয়েছে।",
-    "উপরের উইক রিজেকশন এবং বিক্রেতার চাপ ডাউনের পক্ষে শক্ত সংকেত দিচ্ছে।",
-    "সাপোর্ট ব্রেকের চাপ এবং রিসেন্ট রেড ক্যান্ডেল মোমেন্টাম নেতিবাচক।",
-    "রেঞ্জের উপরের রেজিস্ট্যান্স ধরে ক্লোজিং প্রেশার ডাউনের দিকে যাচ্ছে।",
-]
+app = FastAPI(title="Rahat AI V4 Server")
+ACCESS_KEY = os.getenv("BOT_ACCESS_KEY", "RA-VIP-2026")
 
 
-def _pick_signal(session_id: str, candle_key: int, hint: dict):
-    st = _SESSION_STATE.setdefault(session_id or "default", {
-        "last_dir": "",
-        "streak": 0,
-        "up_idx": -1,
-        "down_idx": -1,
-    })
+class ScreenHint(BaseModel):
+    curY: float = 0
+    openY: float = 0
+    hiY: float = 0
+    loY: float = 0
+    deltaY: float = 0
+    posRatio: float = 0.5
+    greenSlice: int = 0
+    redSlice: int = 0
+    midGreen: int = 0
+    midRed: int = 0
+    upperWick: float = 0
+    lowerWick: float = 0
+    bodyHeight: float = 0
 
-    delta_y = float((hint or {}).get("deltaY") or 0.0)
-    green_s = float((hint or {}).get("greenSlice") or 0.0)
-    red_s = float((hint or {}).get("redSlice") or 0.0)
 
-    score = 0.0
-    if delta_y < -1.0:
-        score += 1.5
-    elif delta_y > 1.0:
-        score -= 1.5
-    score += max(-2.0, min(2.0, (green_s - red_s) * 0.05))
+class ScanRequest(BaseModel):
+    accessKey: Optional[str] = None
+    sessionId: Optional[str] = None
+    asset: Optional[str] = "LIVE_CHART"
+    timeframe: Optional[str] = "1M"
+    candleSeconds: Optional[int] = 60
+    screenHint: Optional[ScreenHint] = None
 
-    if abs(score) >= 0.05:
-        signal = "UP" if score > 0 else "DOWN"
-    else:
-        signal = "DOWN" if st["last_dir"] == "UP" else "UP"
 
-    if signal == st["last_dir"] and st["streak"] >= 2:
-        signal = "DOWN" if signal == "UP" else "UP"
-
-    if signal == st["last_dir"]:
-        st["streak"] += 1
-    else:
-        st["last_dir"] = signal
-        st["streak"] = 1
-
-    if signal == "UP":
-        idx = (st["up_idx"] + 1) % len(UP_RULES)
-        st["up_idx"] = idx
-        reason = UP_RULES[idx]
-    else:
-        idx = (st["down_idx"] + 1) % len(DOWN_RULES)
-        st["down_idx"] = idx
-        reason = DOWN_RULES[idx]
-
-    return signal, reason
+@app.get("/")
+def root():
+    return {"status": "online", "service": "rahat-ai-v4", "endpoints": ["/health", "/api/scan"]}
 
 
 @app.get("/health")
 def health():
-    return jsonify({"status": "ok", "ts": int(time.time())})
+    return {"ok": True, "runtime": "python-fastapi"}
 
 
 @app.post("/api/scan")
-def api_scan():
-    body = request.get_json(silent=True) or {}
-    sid = body.get("sessionId") or request.headers.get("X-Session-Id") or "default"
-    ckey = int(body.get("candleKey") or (time.time() // 60))
-    hint = body.get("screenHint") or {}
+def api_scan(req: ScanRequest):
+    if req.accessKey != ACCESS_KEY:
+        return {"signal": "WAIT", "reason": "অ্যাক্সেস কী সঠিক নয়।"}
 
-    signal, reason = _pick_signal(sid, ckey, hint)
-    return jsonify({
-        "status": "ok",
-        "data": {
-            "signal": signal,
-            "direction": signal,
-            "confidence": 74.0,
-            "reason": reason,
-            "candleKey": ckey,
-        },
-    })
+    hint = req.screenHint or ScreenHint()
+    score = (
+        (hint.greenSlice - hint.redSlice) * 1.4
+        + (hint.midGreen - hint.midRed) * 0.7
+        + (hint.lowerWick - hint.upperWick) * 1.6
+        + (8.0 if hint.posRatio > 0.65 else (-8.0 if hint.posRatio < 0.35 else 0.0))
+        - (hint.deltaY * 0.5)
+    )
 
+    if abs(score) < 0.001:
+        seed = sum(ord(ch) for ch in (req.sessionId or "rahat"))
+        signal = "UP" if seed % 2 == 0 else "DOWN"
+    else:
+        signal = "UP" if score > 0 else "DOWN"
 
-@app.get("/signal")
-def get_signal():
-    sid = request.args.get("sessionId") or "default"
-    ckey = int(request.args.get("candleKey") or (time.time() // 60))
-    signal, reason = _pick_signal(sid, ckey, {})
-    return jsonify({
-        "status": "ok",
-        "data": {
-            "signal": signal,
-            "direction": signal,
-            "confidence": 74.0,
-            "reason": reason,
-            "candleKey": ckey,
-        },
-    })
+    reason = (
+        "সার্ভার বিশ্লেষণে বায়ার চাপ বেশি।"
+        if signal == "UP"
+        else "সার্ভার বিশ্লেষণে সেলার চাপ বেশি।"
+    )
 
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port)
+    return {
+        "signal": signal,
+        "reason": reason,
+        "asset": req.asset or "LIVE_CHART",
+        "timeframe": req.timeframe or "1M",
+        "candleSeconds": req.candleSeconds or 60,
+    }
